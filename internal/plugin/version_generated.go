@@ -2,7 +2,7 @@
 //
 // Identity: 0.2.3+1.0.1
 //
-// The part before "+" is the newest tag reachable from origin/main; the
+// The part before "+" is the integrated baseline from origin/main; the
 // part after it is this fork's own maintained version.
 //
 // Re-run the script after merging a source repository or after shipping
