@@ -887,6 +887,7 @@ func TestPrefixDisabledE2E(t *testing.T) {
 	}
 }
 
+// fork-requirement: OCODE-10
 func TestUnroutableModelExcludedWithDiagnostic(t *testing.T) {
 	m, f, st, yamlText := newIntegrationManager(t)
 	st.setCatalogBody(`{"data":[
@@ -926,8 +927,8 @@ func TestUnroutableModelExcludedWithDiagnostic(t *testing.T) {
 	if !found {
 		t.Fatalf("no unsupported-models host.log call: %s", blob)
 	}
-	if diag.Level != "warn" {
-		t.Fatalf("diagnostic level = %q, want warn", diag.Level)
+	if diag.Level != "warn" || len(diag.Fields) != 0 {
+		t.Fatalf("diagnostic level = %q, fields = %v; want warn and no fields", diag.Level, diag.Fields)
 	}
 	for _, want := range []string{`"weird-unknown-9x": no route determined`, "duplicate model"} {
 		if !strings.Contains(diag.Message, want) {

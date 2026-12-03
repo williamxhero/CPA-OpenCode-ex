@@ -1,44 +1,56 @@
 package plugin
 
 import (
-	"encoding/json"
+	"net/http"
+	"slices"
 	"testing"
 
+	"cpa-credential-opencode/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"cpa-credential-opencode/internal/config"
 )
 
+// fork-requirement: OCODE-07
+
 func TestQuotaInvocationCallbackContextIsForwarded(t *testing.T) {
-	calls := 0
-	bridge := NewHostBridge(func(method string, payload []byte) ([]byte, error) {
-		calls++
-		var request struct {
-			HostCallbackID string `json:"host_callback_id"`
-			URL            string `json:"url"`
-		}
-		if err := json.Unmarshal(payload, &request); err != nil {
-			t.Fatal(err)
-		}
-		if method != pluginabi.MethodHostHTTPDo || request.HostCallbackID != "issued-quota-operation" || request.URL != "https://opencode.ai/inference/go/v1/usage" {
-			t.Errorf("quota context/destination lost")
-		}
-		return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"usage":{"rolling":{"percent":42,"status":"rate-limited","resetsAt":"2027-01-01T00:00:00Z"}}}`)}), nil
-	})
-	m := NewManager(bridge)
-	m.cfg = config.Config{BaseURL: "https://opencode.ai/inference/go/v1"}
-	request := []byte(`{"provider":"opencode-go","attributes":{"api_key":"selected-synthetic"},"host_callback_id":"issued-quota-operation"}`)
-	var response pluginapi.QuotaFetchResponse
-	decodeResult(t, mustHandle(t, m, pluginabi.MethodQuotaFetch, request), &response)
-	if calls != 1 {
-		t.Fatal("quota invoked a fallback or duplicate request")
+	for _, tc := range []struct{ name, id string }{
+		{"scoped", "issued-quota-operation"}, {"unscoped", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, f := newTestManager(func(_ string, _ []byte) ([]byte, error) {
+				return hostOK(pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"usage":{"rolling":{"percent":42}}}`)}), nil
+			})
+			m.cfg = config.Config{BaseURL: "https://quota.test/v1"}
+			request := mustJSON(map[string]any{
+				"provider": "opencode-go", "attributes": map[string]string{"api_key": "selected-synthetic"}, "host_callback_id": tc.id,
+			})
+			var response pluginapi.QuotaFetchResponse
+			decodeResult(t, mustHandle(t, m, pluginabi.MethodQuotaFetch, request), &response)
+			assertRoutingCallback(t, f, pluginabi.MethodHostHTTPDo, 0, http.MethodGet, "https://quota.test/v1/usage")
+			wire := lastWire(t, f, pluginabi.MethodHostHTTPDo)
+			field, found := wire["host_callback_id"]
+			if (tc.id == "" && found) || (tc.id != "" && field != tc.id) {
+				t.Errorf("HTTP callback scope = %v (present=%t), want %q, omitted if empty", field, found, tc.id)
+			}
+		})
 	}
-	var description struct {
-		ScopedHTTP          bool   `json:"scoped_http"`
-		DefaultQuotaBaseURL string `json:"default_quota_base_url"`
+}
+
+func TestQuotaDescribeKeepsLegacyAndScopedCapabilities(t *testing.T) {
+	m := NewManager(nil)
+	raw := mustHandle(t, m, pluginabi.MethodQuotaDescribe, []byte(`{}`))
+	var old pluginapi.QuotaDescribeResponse
+	decodeResult(t, raw, &old)
+	if !slices.Equal(old.SupportedProviders, []string{"opencode-go"}) || old.DisplayName != "OpenCode Go" {
+		t.Fatalf("legacy quota capability changed: %+v", old)
 	}
-	decodeResult(t, mustHandle(t, m, pluginabi.MethodQuotaDescribe, []byte(`{}`)), &description)
-	if !description.ScopedHTTP || description.DefaultQuotaBaseURL != config.DefaultBaseURL {
-		t.Fatal("scoped quota capability not advertised")
+	var scoped struct {
+		Quota     bool   `json:"scoped_http"`
+		Inference bool   `json:"inference_scoped_http"`
+		Default   string `json:"default_quota_base_url"`
+	}
+	decodeResult(t, raw, &scoped)
+	if !scoped.Quota || !scoped.Inference || scoped.Default != "https://opencode.ai/inference/go/v1" {
+		t.Fatalf("additive scoped capabilities = %+v", scoped)
 	}
 }

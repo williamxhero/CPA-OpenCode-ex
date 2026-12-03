@@ -10,6 +10,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+// fork-requirement: OCODE-06
+
 const goWeeklyLimitMessage = "OpenCode Go usage limit reached (weekly, resets in 4d 16h). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/org_synthetic/go."
 
 func TestExecuteGoUsageLimitIsCredentialScoped(t *testing.T) {
