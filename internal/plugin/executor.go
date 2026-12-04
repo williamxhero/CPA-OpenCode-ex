@@ -11,7 +11,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -126,7 +128,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 	}
 	debugTrace("executor received non-stream status=%d body_len=%d", resp.StatusCode, len(resp.Body))
 	if resp.StatusCode >= 400 {
-		return classEnvelope(shared.UpstreamStatusError(resp.StatusCode, resp.Body)), nil
+		return classEnvelope(upstreamFailure(resp.StatusCode, resp.Headers, resp.Body)), nil
 	}
 	// Parse/envelope guard only; true OOM prevention belongs to the host transport's byte cap.
 	if int64(len(resp.Body)) > res.cfg.MaxResponseBytes {
@@ -312,6 +314,61 @@ func convertNonStream(route catalog.Route, sourceFormat string, status int, body
 	return nil, errclass.Translation("unsupported route")
 }
 
+// upstreamFailure classifies one pre-first-byte HTTP failure and, for a
+// transient status, forwards a positive Retry-After as retry_after_seconds.
+// 429 is left untouched so credential quota keeps its existing reset hint.
+func upstreamFailure(status int, headers http.Header, body []byte) *errclass.Error {
+	classified := shared.UpstreamStatusError(status, body)
+	if classified == nil || !forwardsRetryAfter(status) {
+		return classified
+	}
+	if seconds, ok := positiveRetryAfterSeconds(headers); ok {
+		classified.RetryAfterSeconds = seconds
+	}
+	return classified
+}
+
+func forwardsRetryAfter(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524, 525, 526:
+		return true
+	default:
+		return false
+	}
+}
+
+func positiveRetryAfterSeconds(headers http.Header) (int, bool) {
+	raw := retryAfterHeader(headers)
+	if raw == "" {
+		return 0, false
+	}
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || seconds <= 0 || seconds > int64(math.MaxInt) {
+		return 0, false
+	}
+	return int(seconds), true
+}
+
+func retryAfterHeader(headers http.Header) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
+		return raw
+	}
+	for key, values := range headers {
+		if strings.EqualFold(key, "Retry-After") && len(values) > 0 {
+			return strings.TrimSpace(values[0])
+		}
+	}
+	return ""
+}
+
 // classEnvelope renders a classified failure as the wire error envelope;
 // ToEnvelopeError redacts and propagates Retryable/HTTPStatus host-side.
 func classEnvelope(e *errclass.Error) []byte {
@@ -396,7 +453,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))
 	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), inferenceCallbackContextKey{}, req.HostCallbackID), res.cfg.RequestTimeout)
 	defer cancel()
-	st, _, id, err := m.bridge.DoStream(ctx, pluginapi.HTTPRequest{
+	st, headers, id, err := m.bridge.DoStream(ctx, pluginapi.HTTPRequest{
 		Method:  http.MethodPost,
 		URL:     url,
 		Headers: upstreamAuthHeaders(res.rec.Protocol, res.key, sessionID),
@@ -416,7 +473,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 			watchdog.Stop()
 			_ = m.bridge.StreamClose(id)
 		}
-		return classEnvelope(shared.UpstreamStatusError(st, body)), nil
+		return classEnvelope(upstreamFailure(st, headers, body)), nil
 	}
 
 	downID := req.StreamID
