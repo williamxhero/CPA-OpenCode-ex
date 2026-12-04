@@ -11,7 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -322,7 +322,7 @@ func upstreamFailure(status int, headers http.Header, body []byte) *errclass.Err
 	if classified == nil || !forwardsRetryAfter(status) {
 		return classified
 	}
-	if seconds, ok := positiveRetryAfterSeconds(headers); ok {
+	if seconds := positiveRetryAfterSeconds(headers); seconds > 0 {
 		classified.RetryAfterSeconds = seconds
 	}
 	return classified
@@ -342,31 +342,53 @@ func forwardsRetryAfter(status int) bool {
 	}
 }
 
-func positiveRetryAfterSeconds(headers http.Header) (int, bool) {
-	raw := retryAfterHeader(headers)
-	if raw == "" {
-		return 0, false
-	}
-	seconds, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || seconds <= 0 || seconds > int64(math.MaxInt) {
-		return 0, false
-	}
-	return int(seconds), true
+// maxRetryAfterSeconds is the shared cap for a forwarded Retry-After.
+// Values above it clamp here instead of being discarded.
+const maxRetryAfterSeconds = 1<<31 - 1
+
+// positiveRetryAfterSeconds reads Retry-After with Header.Get only.
+// net/http canonicalizes the name, so a non-canonical map key is not a hint.
+func positiveRetryAfterSeconds(headers http.Header) int {
+	return retryAfterSeconds(headers.Get("Retry-After"), time.Now())
 }
 
-func retryAfterHeader(headers http.Header) string {
-	if len(headers) == 0 {
-		return ""
+// retryAfterSeconds parses one Retry-After value at now.
+// A positive integer is that many seconds. An HTTP-date in the future is the
+// remaining whole seconds, rounded up. Zero, negative, past, and invalid
+// values are discarded. Anything above maxRetryAfterSeconds clamps to it.
+func retryAfterSeconds(raw string, now time.Time) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
 	}
-	if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
-		return raw
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	if err == nil {
+		return clampRetryAfterSeconds(seconds)
 	}
-	for key, values := range headers {
-		if strings.EqualFold(key, "Retry-After") && len(values) > 0 {
-			return strings.TrimSpace(values[0])
-		}
+	if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(raw, "-") {
+		return maxRetryAfterSeconds
 	}
-	return ""
+	when, err := http.ParseTime(raw)
+	if err != nil || !when.After(now) {
+		return 0
+	}
+	limit := now.Add(time.Duration(maxRetryAfterSeconds) * time.Second)
+	if !when.Before(limit) {
+		return maxRetryAfterSeconds
+	}
+	remaining := when.Sub(now)
+	whole := int((remaining + time.Second - 1) / time.Second)
+	return clampRetryAfterSeconds(int64(whole))
+}
+
+func clampRetryAfterSeconds(seconds int64) int {
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds > maxRetryAfterSeconds {
+		return maxRetryAfterSeconds
+	}
+	return int(seconds)
 }
 
 // classEnvelope renders a classified failure as the wire error envelope;

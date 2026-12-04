@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -271,4 +272,126 @@ func transientFaultResponder(fc transientFault) func(string, []byte) ([]byte, er
 			return hostOK(map[string]any{}), nil
 		}
 	}
+}
+
+func TestRetryAfterParseTable(t *testing.T) {
+	now := time.Date(2026, 12, 5, 1, 2, 3, 500000000, time.UTC)
+	exactNow := time.Date(2026, 12, 5, 1, 2, 3, 0, time.UTC)
+	cases := []struct {
+		name string
+		raw  string
+		now  time.Time
+		want int
+	}{
+		{name: "seconds", raw: "2", now: now, want: 2},
+		{
+			name: "http-date future",
+			raw:  gmtDate(time.Date(2026, 12, 5, 1, 2, 5, 0, time.UTC)),
+			now:  now,
+			want: 2,
+		},
+		{
+			name: "http-date future exact",
+			raw:  gmtDate(exactNow.Add(2 * time.Second)),
+			now:  exactNow,
+			want: 2,
+		},
+		{
+			name: "http-date past",
+			raw:  gmtDate(time.Date(2026, 12, 5, 1, 2, 3, 0, time.UTC)),
+			now:  now,
+			want: 0,
+		},
+		{name: "zero", raw: "0", now: now, want: 0},
+		{name: "negative", raw: "-5", now: now, want: 0},
+		{name: "junk", raw: "soon", now: now, want: 0},
+		{name: "huge", raw: "9999999999", now: now, want: maxRetryAfterSeconds},
+		{
+			name: "http-date far future",
+			raw:  gmtDate(time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)),
+			now:  now,
+			want: maxRetryAfterSeconds,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := retryAfterSeconds(tc.raw, tc.now); got != tc.want {
+				t.Fatalf("retryAfterSeconds(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	canonical := http.Header{}
+	canonical.Set("retry-after", "2")
+	if got := positiveRetryAfterSeconds(canonical); got != 2 {
+		t.Fatalf("Header.Get seconds = %d, want 2", got)
+	}
+	nonCanonical := http.Header{"retry-after": []string{"9"}}
+	if got := positiveRetryAfterSeconds(nonCanonical); got != 0 {
+		t.Fatalf("non-canonical map key = %d, want 0", got)
+	}
+	past := http.Header{}
+	past.Set("Retry-After", "Thu, 01 Jan 1970 00:00:00 GMT")
+	if got := positiveRetryAfterSeconds(past); got != 0 {
+		t.Fatalf("past HTTP-date = %d, want 0", got)
+	}
+	future := http.Header{}
+	future.Set("Retry-After", gmtDate(time.Now().UTC().Add(2*time.Hour)))
+	if got := positiveRetryAfterSeconds(future); got < 7190 || got > 7210 {
+		t.Fatalf("future HTTP-date = %d, want about 7200", got)
+	}
+}
+
+func gmtDate(when time.Time) string {
+	return strings.ReplaceAll(when.UTC().Format(http.TimeFormat), "UTC", "GMT")
+}
+
+func TestTransientStatusSetForwardsRetryAfter(t *testing.T) {
+	statuses := []int{
+		http.StatusRequestTimeout,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524, 525, 526,
+	}
+	for _, stream := range []bool{false, true} {
+		for _, status := range statuses {
+			fc := transientFault{
+				Name:              "status " + strconv.Itoa(status),
+				Kind:              faultHTTP,
+				Status:            status,
+				RetryAfter:        "2",
+				Body:              "unavailable",
+				WantStatus:        status,
+				WantRetryAfter:    2,
+				WantCode:          retryAfterForwardCode(status),
+				WantUpstreamCalls: 1,
+			}
+			t.Run(faultRunName(stream, fc.Name), func(t *testing.T) {
+				runTransientFault(t, stream, fc)
+			})
+		}
+		denied := transientFault{
+			Name:              "429 does not forward Retry-After",
+			Kind:              faultHTTP,
+			Status:            http.StatusTooManyRequests,
+			RetryAfter:        "2",
+			Body:              "slow down",
+			WantStatus:        http.StatusTooManyRequests,
+			WantRetryAfter:    0,
+			WantCode:          "rate_limit",
+			WantUpstreamCalls: 1,
+		}
+		t.Run(faultRunName(stream, denied.Name), func(t *testing.T) {
+			runTransientFault(t, stream, denied)
+		})
+	}
+}
+
+func retryAfterForwardCode(status int) string {
+	if status >= 500 {
+		return "upstream_server_failure"
+	}
+	return "unsupported_protocol_or_parameter"
 }
