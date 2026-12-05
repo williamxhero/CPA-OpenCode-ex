@@ -11,10 +11,12 @@ import (
 	"sync"
 	"testing"
 
+	"cpa-credential-opencode/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"cpa-credential-opencode/internal/config"
 )
+
+// fork-requirement: OCODE-01
 
 // Model the host's persisted auth list, including a fresh Manager after restart.
 func credentialTestHost(t *testing.T) (*HostBridge, *fakeCaller) {
@@ -54,7 +56,7 @@ func postCredential(t *testing.T, m *Manager, body string) pluginapi.ManagementR
 	t.Helper()
 	var resp pluginapi.ManagementResponse
 	decodeResult(t, mustHandle(t, m, pluginabi.MethodManagementHandle, mustJSON(pluginapi.ManagementRequest{
-		Method: http.MethodPost, Path: "/v0/management/plugins/" + pluginName + "/credentials", Body: []byte(body),
+		Method: http.MethodPost, Path: "/v0/management/plugins/cpa-credential-opencode/credentials", Body: []byte(body),
 	})), &resp)
 	return resp
 }
@@ -92,7 +94,7 @@ func TestCredentialCreatePersistDuplicateAndQuota(t *testing.T) {
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored["type"] != ProviderID || stored["label"] != "Personal" || stored["id"] != got.ID || stored["api_key"] != key || stored["base_url"] != "https://form.test/v1" {
+	if stored["type"] != "opencode-go" || stored["label"] != "Personal" || stored["id"] != got.ID || stored["api_key"] != key || stored["base_url"] != "https://form.test/v1" {
 		t.Fatal("incorrect stored credential")
 	}
 	parsed, err := (authProvider{cfg: m.cfg}).ParseAuth(context.Background(), pluginapi.AuthParseRequest{Provider: ProviderID, RawJSON: raw})
@@ -109,7 +111,7 @@ func TestCredentialCreatePersistDuplicateAndQuota(t *testing.T) {
 	if len(f.callsOf(pluginabi.MethodHostAuthSave)) != 1 {
 		t.Fatal("duplicate wrote a credential")
 	}
-	list, err := restarted.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/" + pluginName + "/quota-usage", Body: []byte(`{}`)})
+	list, err := restarted.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/cpa-credential-opencode/quota-usage", Body: []byte(`{}`)})
 	var cards legacyQuotaList
 	if err != nil || json.Unmarshal(list.Body, &cards) != nil || len(cards.Cards) != 2 {
 		t.Fatalf("quota list=%s err=%v", list.Body, err)
@@ -165,7 +167,7 @@ func TestCredentialValidation(t *testing.T) {
 			if tt.status != 200 && len(f.callsOf(pluginabi.MethodHostAuthSave)) != 0 {
 				t.Fatal("invalid request persisted")
 			}
-			if tt.name == "default name" && !strings.Contains(string(resp.Body), `"label":"`+maskAPIKey("dummy")+`"`) {
+			if tt.name == "default name" && !strings.Contains(string(resp.Body), `"label":"d...y"`) {
 				t.Fatal("missing default label")
 			}
 		})
@@ -212,7 +214,7 @@ func TestCredentialConfiguredDuplicateAndConcurrentCreate(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, err := m.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/" + pluginName + "/credentials", Body: []byte(`{"base_url":"https://host/v1","api_key":"concurrent-dummy"}`)})
+			resp, err := m.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/cpa-credential-opencode/credentials", Body: []byte(`{"base_url":"https://host/v1","api_key":"concurrent-dummy"}`)})
 			if err != nil {
 				statuses <- 0
 			} else {

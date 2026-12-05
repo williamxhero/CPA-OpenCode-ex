@@ -9,10 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"cpa-credential-opencode/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
-	"cpa-credential-opencode/internal/config"
 )
+
+// fork-requirement: OCODE-01
+// fork-requirement: OCODE-02
 
 // The live host reports plugin-managed records with a path relative to its own working
 // directory, and can report records that no longer exist. Neither may abort
@@ -199,7 +202,7 @@ func TestCredentialPanelQuotaFetchAndLabel(t *testing.T) {
 		}
 		return hostOK(pluginapi.HTTPResponse{StatusCode: 200, Body: []byte(`{"usage":{"weekly":{"percent":5}}}`)}), nil
 	}
-	resp, err = m.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/" + pluginName + "/quota-usage", Body: mustJSON(legacyQuotaRequest{KeyID: created.ID})})
+	resp, err = m.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/cpa-credential-opencode/quota-usage", Body: mustJSON(legacyQuotaRequest{KeyID: created.ID})})
 	var card legacyQuotaCard
 	if err != nil || json.Unmarshal(resp.Body, &card) != nil || card.KeyID != created.ID || card.Label != "Panel" || card.Usage == nil {
 		t.Fatalf("quota=%s err=%v", resp.Body, err)
@@ -248,7 +251,7 @@ func TestCredentialBrokenFileDoesNotBreakConfiguredQuota(t *testing.T) {
 	m := NewManager(NewHostBridge(f.call))
 	m.cfg = config.Config{BaseURL: config.DefaultBaseURL, APIKeys: []config.APIKey{{Value: "healthy-dummy"}}}
 	id, _ := quotaIdentity("healthy-dummy")
-	resp, err := m.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/" + pluginName + "/quota-usage", Body: mustJSON(legacyQuotaRequest{KeyID: id})})
+	resp, err := m.HandleManagement(context.Background(), pluginapi.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/cpa-credential-opencode/quota-usage", Body: mustJSON(legacyQuotaRequest{KeyID: id})})
 	var card legacyQuotaCard
 	if err != nil || json.Unmarshal(resp.Body, &card) != nil || card.Usage == nil {
 		t.Fatalf("quota=%s err=%v", resp.Body, err)
