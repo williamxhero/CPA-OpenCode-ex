@@ -1,195 +1,453 @@
 {
-  "requirements": [
-    {
-      "id": "OCODE-01",
-      "title": "Management credential creation",
-      "priority": "P0",
-      "contract": "POST validates the URL and key, persists one credential via host auth.save and returns its identity. Invalid input is 400 and duplicate key/base URL is 409. Neither responses nor logs expose the key.",
-      "surface": ["POST /v0/management/plugins/cpa-credential-opencode/credentials", "host.auth.save"],
-      "files": ["internal/plugin/plugin.go", "internal/plugin/management.go", "internal/plugin/credentials.go", "internal/config/config.go"],
-      "tests": [
-        "./internal/plugin::TestCredentialCreatePersistDuplicateAndQuota",
-        "./internal/plugin::TestCredentialValidation",
-        "./internal/plugin::TestCredentialSecretLabelAndSaveRejection"
-      ],
-      "forbid": ["(?s)\\bfunc \\(m \\*Manager\\) HandleCall\\([^\\r\\n]*\\{(?:(?!\\bcase pluginabi\\.MethodManagementHandle\\s*:).)*?^\\tcase pluginabi\\.MethodQuotaIdentifier:", "^\\tpluginName\\s*=\\s*\"opencode-go-cliproxyapi\""],
-      "guard": {},
-      "notes": "Windows offline candidate (Go 1.27.0, CGO_ENABLED=1): `go vet ./...` (4.29 s), `go test ./... -count=1 -v` (84.50 s; 589 top-level passes), `python -B -m unittest ops.windows.test_deploy_plugin -v` (5.74 s; 6 passes), `go build -trimpath -buildmode=c-shared -o <scratch>/cpa-credential-opencode.dll .` (8.11 s). All exit 0; no live tags or deploy. P0 guards are registered but formal #126 revert-proof is deferred."
-    },
-    {
-      "id": "OCODE-02",
-      "title": "Selected credential base URL precedence",
-      "priority": "P0",
-      "contract": "The selected base_url overrides the configured URL for both inference and quota. Missing values fall back to configuration, while an invalid value fails without an outbound request.",
-      "surface": ["auth.parse", "executor.execute", "executor.execute_stream", "quota.fetch"],
-      "files": ["internal/plugin/auth.go", "internal/plugin/credentials.go", "internal/plugin/executor.go", "internal/plugin/quota.go"],
-      "tests": ["./internal/plugin::TestCredentialBaseURLConsistentAcrossInferenceAndQuota", "./internal/plugin::TestCredentialStorageURLAndInvalidExecution"],
-      "forbid": ["^\\s*baseURL, timeout := m\\.cfg\\.BaseURL, m\\.cfg\\.RequestTimeout\\s*$", "Message: \"selected auth has no api key\"\\}\\)[ \\t]*\\r?\\n[ \\t]*\\}[ \\t]*\\r?\\n[ \\t]*var rec catalog\\.ModelRecord"],
-      "guard": {},
-      "notes": "Independent inference and quota rollback mutations were red, restored code green. On SDK v8.0.0 quota.fetch takes attributes only; auth.parse promotes stored base_url, while inference also supports raw storage fallback."
-    },
-    {
-      "id": "OCODE-03",
-      "title": "Credential labels and safe filenames",
-      "priority": "P1",
-      "contract": "Explicit aliases are preserved; otherwise the visible label masks the key, revealing fewer characters for short keys. Generated auth filenames do not include the key fragments from the mask.",
-      "surface": ["plugin.register", "host.auth.save", "auth.parse"],
-      "files": ["internal/plugin/auth.go", "internal/plugin/plugin.go", "internal/plugin/credentials.go"],
-      "tests": ["./internal/plugin::TestPublishedCredentialLabelsAndFilenames"],
-      "forbid": [],
-      "guard": {},
-      "notes": "The configured fallback filename is OpenCode-Go.json after sanitizing the label; the label itself remains a mask."
-    },
-    {
-      "id": "OCODE-04",
-      "title": "Legacy embedded quota page and usage route",
-      "priority": "P0",
-      "contract": "The legacy resource returns the embedded quota page. The legacy quota-usage route lists cards, adapts the native quota readings for a selected credential, and returns 404 for unknown keys or 502 when native quota fails.",
-      "surface": ["GET /v0/resource/plugins/cpa-credential-opencode/quota", "POST /v0/management/plugins/cpa-credential-opencode/quota-usage"],
-      "files": ["internal/plugin/plugin.go", "internal/plugin/management.go", "internal/plugin/quota.go", "resources/embed.go", "resources/quota_page.html"],
-      "tests": ["./internal/plugin::TestManagementRegistrationIncludesQuotaResource", "./internal/plugin::TestLegacyQuotaResourceUsesNativeQuotaProvider"],
-      "forbid": ["(?s)\\bfunc \\(m \\*Manager\\) HandleCall\\([^\\r\\n]*\\{(?:(?!\\bcase pluginabi\\.MethodManagementRegister\\s*:).)*?^\\tcase pluginabi\\.MethodQuotaIdentifier:", "^\\s*const endpoint = \"/v0/management/plugins/opencode-go-cliproxyapi/quota-usage\";"],
-      "guard": {},
-      "notes": "At the plugin ABI, an omitted status (zero) on a successful GET/POST means HTTP 200 at the host."
-    },
-    {
-      "id": "OCODE-05",
-      "title": "Published cpa-credential-opencode identity",
-      "priority": "P1",
-      "contract": "The registered identity, management route namespace, module, release workflow ID and the served quota page endpoint agree on cpa-credential-opencode. Registration advertises management_api and the composed version.",
-      "surface": ["plugin.register", "management.register", "GET /v0/resource/plugins/cpa-credential-opencode/quota", "release workflow"],
-      "files": ["go.mod", ".github/workflows/build.yml", "internal/plugin/plugin.go", "internal/plugin/management.go", "resources/quota_page.html"],
-      "tests": ["./internal/plugin::TestManagementRegistrationIncludesQuotaResource", "./internal/plugin::TestOpenCodePublishedPluginIdentity", "./internal/plugin::TestGeneratedVersionMatchesFileAndRegistration"],
-      "forbid": ["^(?:module|[ \\t]*PLUGIN_ID:)[ \\t]+opencode-go-cliproxyapi[ \\t]*\\r?$"],
-      "guard": {},
-      "notes": "Literal route expectations are independent of pluginName. Plugin rename and HTML endpoint drift were separately tested red, restored green."
-    },
-    {
-      "id": "OCODE-06",
-      "title": "Credential-scoped OpenCode quota rejection",
-      "priority": "P1",
-      "contract": "An explicit OpenCode Go rolling, weekly or monthly usage-limit HTTP 429 marks only the selected credential as quota exhausted. Generic 429s retain normal retry semantics; invalid, missing or out-of-bound reset hints do not invent a time.",
-      "surface": ["errclass.FromStatus", "executor.execute", "executor.execute_stream"],
-      "files": ["internal/errclass/opencode_quota.go", "internal/errclass/errclass.go", "internal/plugin/executor.go"],
-      "tests": ["./internal/errclass::TestOpenCodeQuotaLimitBoundaries", "./internal/plugin::TestExecuteGoUsageLimitIsCredentialScoped"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Existing duration grammar accepts unit tokens separated by whitespace (e.g. 4h 30m); compact 4h30m is classified without a reset hint. No grammar change."
-    },
-    {
-      "id": "OCODE-07",
-      "title": "Scoped host callbacks and additive quota capabilities",
-      "priority": "P0",
-      "contract": "Selected quota and inference calls forward the host-issued callback ID on outbound HTTP, including streaming inference. quota.describe retains the old provider metadata and adds scoped_http, inference_scoped_http and default_quota_base_url.",
-      "surface": ["quota.fetch", "quota.describe", "executor.execute", "executor.execute_stream", "host.http.do", "host.http.do_stream"],
-      "files": ["internal/plugin/plugin.go", "internal/plugin/executor.go", "internal/plugin/hostbridge.go", "go.mod"],
-      "tests": ["./internal/plugin::TestQuotaInvocationCallbackContextIsForwarded", "./internal/plugin::TestExecutorInvocationForwardsScopedHTTPContext", "./internal/plugin::TestQuotaDescribeKeepsLegacyAndScopedCapabilities"],
-      "forbid": ["return okEnvelope\\(pluginapi\\.QuotaDescribeResponse\\{SupportedProviders:", "(?s)\\btype hostHTTPReq struct \\{(?:(?!host_callback_id)[^}])*\\}", "^\\t\\tresult, err := m\\.FetchQuota\\(context\\.Background\\(\\), req\\)"],
-      "guard": {},
-      "notes": "Offline ABI checks only: tests do not exercise Core gate policy or end-to-end admission."
-    },
-    {
-      "id": "OCODE-08",
-      "title": "Default /inference/go/v1 endpoint",
-      "priority": "P1",
-      "contract": "Without a base-url setting, discovery, inference and quota target https://opencode.ai/inference/go/v1 and metadata advertises it. Explicit base-url settings, including the legacy /zen/go/v1 path, still take precedence.",
-      "surface": ["base-url", "plugin.register", "executor.execute", "quota.fetch"],
-      "files": ["internal/config/config.go", "internal/plugin/plugin.go", "internal/plugin/executor.go", "internal/plugin/quota.go"],
-      "tests": ["./internal/plugin::TestOpenCodeEndpointDefaultAndExplicitOverride"],
-      "forbid": ["^\\s*DefaultBaseURL\\s*=\\s*\"https://opencode\\.ai/zen/go/v1\""],
-      "guard": {},
-      "notes": "ops/windows/README.md at c6f1272 records a then-production explicit /zen/go/v1 pin; RELEASE_NOTES.md explains default versus override. No tracked manifest establishes the current production value or intent; live configuration not checked. The offline legacy-default mutation went red."
-    },
-    {
-      "id": "OCODE-09",
-      "title": "Catalog protocol hints and fork family routing",
-      "priority": "P1",
-      "contract": "Absent a user override, catalog api hints win over family defaults. The fork families remain routable without hints, modern metadata is preserved, and a model with no route is excluded and diagnosed.",
-      "surface": ["catalog.New/Refresh/Lookup/Models/Unsupported", "model.static", "executor.execute"],
-      "files": ["internal/catalog/catalog.go", "internal/plugin/plugin.go", "internal/plugin/executor.go"],
-      "tests": ["./internal/catalog::TestForkCatalogRoutesThroughPublicSnapshot"],
-      "forbid": ["(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"space-bunny\").)*^\\}", "(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"beam\").)*^\\}", "(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"iceman\").)*^\\}", "(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"claude\").)*^\\}"],
-      "guard": {},
-      "notes": "The upstream table at 2cfb5f7 is missing space-bunny, beam, iceman and claude. Swapping in that table made both L1 and the independent public-snapshot test red; removing the hint produced a separate behavior failure. The restored table and hint pass."
-    },
-    {
-      "id": "OCODE-10",
-      "title": "Catalog diagnostics in host log messages",
-      "priority": "P2",
-      "contract": "Catalog refresh puts excluded model identities and reasons plus normalization warnings in the visible warn message, not only in fields that the host ignores.",
-      "surface": ["plugin.reconfigure", "host.log", "model.static"],
-      "files": ["internal/plugin/plugin.go", "internal/catalog/catalog.go"],
-      "tests": ["./internal/plugin::TestUnroutableModelExcludedWithDiagnostic"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Uses an in-process loopback fixture, not a live host or upstream."
-    },
-    {
-      "id": "OCODE-11",
-      "title": "Cold-start auth path tolerance and strict creation",
-      "priority": "P0",
-      "contract": "Registration can recover an existing credential from a readable relative host path and skip unreadable or malformed files. Credential creation refuses to proceed if existing credentials cannot be inspected for duplicates.",
-      "surface": ["plugin.register", "host.auth.list", "host.auth.save", "POST /v0/management/plugins/cpa-credential-opencode/credentials"],
-      "files": ["internal/plugin/plugin.go", "internal/plugin/credentials.go", "internal/plugin/auth.go"],
-      "tests": ["./internal/plugin::TestColdStartRegistersWithMixedHostAuthPaths", "./internal/plugin::TestCredentialRouteToleratesRelativeHostPaths"],
-      "forbid": ["return fmt\\.Errorf\\(\"(?:existing auth record has no absolute path|cannot read existing plugin auth record|existing plugin auth record is invalid)\"\\)"],
-      "guard": {},
-      "notes": "The mixed host list has a broken absolute file, a missing relative path and a readable relative file without a host ID. Only the new configured credential should be saved at registration."
-    },
-    {
-      "id": "OCODE-12",
-      "title": "Composed version identity",
-      "priority": "P1",
-      "contract": "VERSION, the compiled generated constant and plugin registration report the same upstream baseline plus fork semver identity.",
-      "surface": ["VERSION", "ordinary build", "plugin.register"],
-      "files": ["VERSION", "internal/plugin/version_generated.go", "internal/plugin/plugin.go", "AGENTS.md"],
-      "tests": ["./internal/plugin::TestGeneratedVersionMatchesFileAndRegistration"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Hub ops/update-versions.ps1 -Check with explicit isolated -Root and -Repository validates the upstream tag portion; the Go test is Git-independent. A valid-looking mismatched VERSION file went red without editing generated code."
-    },
-    {
-      "id": "OCODE-13",
-      "title": "Guarded Windows deployment and rollback",
-      "priority": "P2",
-      "contract": "The pinned Windows launcher records launch/exit receipts; deployment verifies hashes and a recovery watchdog before stopping in reverse dependency order. On failure it restores verified files and records rollback without credential material.",
-      "surface": ["ops/windows/deploy_plugin.py <manifest.json>", "ops/windows/deploy_plugin.py <manifest.json> --recover", "ops/windows/run-deployment.ps1"],
-      "files": ["ops/windows/deploy_plugin.py", "ops/windows/run-deployment.ps1", "ops/windows/README.md"],
-      "tests": [
-        "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_bad_backup_refuses_before_stop",
-        "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_rollback_restores_hash_and_records_result",
-        "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_service_start_attempts_every_original_service",
-        "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_slow_connection_close_has_total_deadline",
-        "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_stop_refuses_pending_service_state",
-        "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_stop_reverse_dependency_order"
-      ],
-      "forbid": [],
-      "guard": {},
-      "notes": "Offline unit evidence for backup rejection, rollback, dependencies and bounded HTTP; elevation, actual services/watchdog handshake and installed stack are not exercised."
-    },
-    {
-      "id": "OCODE-14",
-      "title": "Opt-in controlled live fixtures only",
-      "priority": "P2",
-      "contract": "The scoped-quota and inference-gate live fixtures require opt-in environment settings and literal loopback fixture URLs. They do not default to the user's CPA listener.",
-      "surface": ["CPA_QUOTA_CONTROLLED_*", "CPA_GATE_CONTROLLED_*"],
-      "files": ["tests/live_smoke_test.go"],
-      "tests": [],
-      "forbid": [],
-      "guard": {},
-      "notes": "manual: inspect TestLiveControlledScopedQuota and TestLiveControlledInferenceGate in tests/live_smoke_test.go for unset-env Skip and literal loopback validation before any request. Actual fixture acceptance requires isolated Manager/Core and plugin; live-tagged tests intentionally not executed for #122."
-    },
-    {
-      "id": "OCODE-15",
-      "title": "Chinese fork homepage and separate upstream guide",
-      "priority": "P2",
-      "contract": "README.md remains the Chinese fork homepage with a single labelled entry to the English README-source.md archive. The archive tracks the upstream guide independently; AGENTS.md retains the coordinated version-bump policy.",
-      "surface": ["README.md", "README-source.md", "AGENTS.md"],
-      "files": ["README.md", "README-source.md", "AGENTS.md"],
-      "tests": ["./internal/plugin::TestForkHomepageKeepsSeparateUpstreamGuide", "./internal/plugin::TestGeneratedVersionMatchesFileAndRegistration"],
-      "forbid": [],
-      "guard": {},
-      "notes": "Replacing the homepage with the English archive went red. At merge review compare README-source.md with the incoming upstream guide, verify its relative links, and check that AGENTS.md still documents the Hub's coordinated version bump and -Check. The mapped tests cover the homepage/archive split and the resulting version identity, not those review steps."
-    }
-  ]
+    "requirements":  [
+                         {
+                             "id":  "OCODE-01",
+                             "title":  "Management credential creation",
+                             "priority":  "P0",
+                             "contract":  "POST validates the URL and key, persists one credential via host auth.save and returns its identity. Invalid input is 400 and duplicate key/base URL is 409. Neither responses nor logs expose the key.",
+                             "surface":  [
+                                             "POST /v0/management/plugins/cpa-credential-opencode/credentials",
+                                             "host.auth.save"
+                                         ],
+                             "files":  [
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/management.go",
+                                           "internal/plugin/credentials.go",
+                                           "internal/config/config.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestCredentialCreatePersistDuplicateAndQuota",
+                                           "./internal/plugin::TestCredentialValidation",
+                                           "./internal/plugin::TestCredentialSecretLabelAndSaveRejection"
+                                       ],
+                             "forbid":  [
+                                            "(?s)\\bfunc \\(m \\*Manager\\) HandleCall\\([^\\r\\n]*\\{(?:(?!\\bcase pluginabi\\.MethodManagementHandle\\s*:).)*?^\\tcase pluginabi\\.MethodQuotaIdentifier:",
+                                            "^\\tpluginName\\s*=\\s*\"opencode-go-cliproxyapi\""
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "upstream-washout origin/main on protected files ; ./internal/plugin::TestCredentialCreatePersistDuplicateAndQuota \u0026\u0026 ./internal/plugin::TestCredentialValidation \u0026\u0026 ./internal/plugin::TestCredentialSecretLabelAndSaveRejection",
+                                           "result":  "washout -\u003e red; restore worktree discarded",
+                                           "proof_method":  "upstream-washout",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "no separable introduce commit; proved via upstream-washout against origin/main"
+                                       },
+                             "notes":  "Windows offline candidate (Go 1.27.0, CGO_ENABLED=1): `go vet ./...` (4.29 s), `go test ./... -count=1 -v` (84.50 s; 589 top-level passes), `python -B -m unittest ops.windows.test_deploy_plugin -v` (5.74 s; 6 passes), `go build -trimpath -buildmode=c-shared -o \u003cscratch\u003e/cpa-credential-opencode.dll .` (8.11 s). All exit 0; no live tags or deploy. P0 guards are registered but formal #126 revert-proof is deferred."
+                         },
+                         {
+                             "id":  "OCODE-02",
+                             "title":  "Selected credential base URL precedence",
+                             "priority":  "P0",
+                             "contract":  "The selected base_url overrides the configured URL for both inference and quota. Missing values fall back to configuration, while an invalid value fails without an outbound request.",
+                             "surface":  [
+                                             "auth.parse",
+                                             "executor.execute",
+                                             "executor.execute_stream",
+                                             "quota.fetch"
+                                         ],
+                             "files":  [
+                                           "internal/plugin/auth.go",
+                                           "internal/plugin/credentials.go",
+                                           "internal/plugin/executor.go",
+                                           "internal/plugin/quota.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestCredentialBaseURLConsistentAcrossInferenceAndQuota",
+                                           "./internal/plugin::TestCredentialStorageURLAndInvalidExecution"
+                                       ],
+                             "forbid":  [
+                                            "^\\s*baseURL, timeout := m\\.cfg\\.BaseURL, m\\.cfg\\.RequestTimeout\\s*$",
+                                            "Message: \"selected auth has no api key\"\\}\\)[ \\t]*\\r?\\n[ \\t]*\\}[ \\t]*\\r?\\n[ \\t]*var rec catalog\\.ModelRecord"
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "upstream-washout origin/main on protected files ; ./internal/plugin::TestCredentialBaseURLConsistentAcrossInferenceAndQuota \u0026\u0026 ./internal/plugin::TestCredentialStorageURLAndInvalidExecution",
+                                           "result":  "washout -\u003e red; restore worktree discarded",
+                                           "proof_method":  "upstream-washout",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "no separable introduce commit; proved via upstream-washout against origin/main"
+                                       },
+                             "notes":  "Independent inference and quota rollback mutations were red, restored code green. On SDK v8.0.0 quota.fetch takes attributes only; auth.parse promotes stored base_url, while inference also supports raw storage fallback."
+                         },
+                         {
+                             "id":  "OCODE-03",
+                             "title":  "Credential labels and safe filenames",
+                             "priority":  "P1",
+                             "contract":  "Explicit aliases are preserved; otherwise the visible label masks the key, revealing fewer characters for short keys. Generated auth filenames do not include the key fragments from the mask.",
+                             "surface":  [
+                                             "plugin.register",
+                                             "host.auth.save",
+                                             "auth.parse"
+                                         ],
+                             "files":  [
+                                           "internal/plugin/auth.go",
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/credentials.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestPublishedCredentialLabelsAndFilenames"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "The configured fallback filename is OpenCode-Go.json after sanitizing the label; the label itself remains a mask."
+                         },
+                         {
+                             "id":  "OCODE-04",
+                             "title":  "Legacy embedded quota page and usage route",
+                             "priority":  "P0",
+                             "contract":  "The legacy resource returns the embedded quota page. The legacy quota-usage route lists cards, adapts the native quota readings for a selected credential, and returns 404 for unknown keys or 502 when native quota fails.",
+                             "surface":  [
+                                             "GET /v0/resource/plugins/cpa-credential-opencode/quota",
+                                             "POST /v0/management/plugins/cpa-credential-opencode/quota-usage"
+                                         ],
+                             "files":  [
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/management.go",
+                                           "internal/plugin/quota.go",
+                                           "resources/embed.go",
+                                           "resources/quota_page.html"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestManagementRegistrationIncludesQuotaResource",
+                                           "./internal/plugin::TestLegacyQuotaResourceUsesNativeQuotaProvider"
+                                       ],
+                             "forbid":  [
+                                            "(?s)\\bfunc \\(m \\*Manager\\) HandleCall\\([^\\r\\n]*\\{(?:(?!\\bcase pluginabi\\.MethodManagementRegister\\s*:).)*?^\\tcase pluginabi\\.MethodQuotaIdentifier:",
+                                            "^\\s*const endpoint = \"/v0/management/plugins/opencode-go-cliproxyapi/quota-usage\";"
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "upstream-washout origin/main on protected files ; ./internal/plugin::TestManagementRegistrationIncludesQuotaResource \u0026\u0026 ./internal/plugin::TestLegacyQuotaResourceUsesNativeQuotaProvider",
+                                           "result":  "washout -\u003e red; restore worktree discarded",
+                                           "proof_method":  "upstream-washout",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "no separable introduce commit; proved via upstream-washout against origin/main"
+                                       },
+                             "notes":  "At the plugin ABI, an omitted status (zero) on a successful GET/POST means HTTP 200 at the host."
+                         },
+                         {
+                             "id":  "OCODE-05",
+                             "title":  "Published cpa-credential-opencode identity",
+                             "priority":  "P1",
+                             "contract":  "The registered identity, management route namespace, module, release workflow ID and the served quota page endpoint agree on cpa-credential-opencode. Registration advertises management_api and the composed version.",
+                             "surface":  [
+                                             "plugin.register",
+                                             "management.register",
+                                             "GET /v0/resource/plugins/cpa-credential-opencode/quota",
+                                             "release workflow"
+                                         ],
+                             "files":  [
+                                           "go.mod",
+                                           ".github/workflows/build.yml",
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/management.go",
+                                           "resources/quota_page.html"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestManagementRegistrationIncludesQuotaResource",
+                                           "./internal/plugin::TestOpenCodePublishedPluginIdentity",
+                                           "./internal/plugin::TestGeneratedVersionMatchesFileAndRegistration"
+                                       ],
+                             "forbid":  [
+                                            "^(?:module|[ \\t]*PLUGIN_ID:)[ \\t]+opencode-go-cliproxyapi[ \\t]*\\r?$"
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Literal route expectations are independent of pluginName. Plugin rename and HTML endpoint drift were separately tested red, restored green."
+                         },
+                         {
+                             "id":  "OCODE-06",
+                             "title":  "Credential-scoped OpenCode quota rejection",
+                             "priority":  "P1",
+                             "contract":  "An explicit OpenCode Go rolling, weekly or monthly usage-limit HTTP 429 marks only the selected credential as quota exhausted. Generic 429s retain normal retry semantics; invalid, missing or out-of-bound reset hints do not invent a time.",
+                             "surface":  [
+                                             "errclass.FromStatus",
+                                             "executor.execute",
+                                             "executor.execute_stream"
+                                         ],
+                             "files":  [
+                                           "internal/errclass/opencode_quota.go",
+                                           "internal/errclass/errclass.go",
+                                           "internal/plugin/executor.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/errclass::TestOpenCodeQuotaLimitBoundaries",
+                                           "./internal/plugin::TestExecuteGoUsageLimitIsCredentialScoped"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Existing duration grammar accepts unit tokens separated by whitespace (e.g. 4h 30m); compact 4h30m is classified without a reset hint. No grammar change."
+                         },
+                         {
+                             "id":  "OCODE-07",
+                             "title":  "Scoped host callbacks and additive quota capabilities",
+                             "priority":  "P0",
+                             "contract":  "Selected quota and inference calls forward the host-issued callback ID on outbound HTTP, including streaming inference. quota.describe retains the old provider metadata and adds scoped_http, inference_scoped_http and default_quota_base_url.",
+                             "surface":  [
+                                             "quota.fetch",
+                                             "quota.describe",
+                                             "executor.execute",
+                                             "executor.execute_stream",
+                                             "host.http.do",
+                                             "host.http.do_stream"
+                                         ],
+                             "files":  [
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/executor.go",
+                                           "internal/plugin/hostbridge.go",
+                                           "go.mod"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestQuotaInvocationCallbackContextIsForwarded",
+                                           "./internal/plugin::TestExecutorInvocationForwardsScopedHTTPContext",
+                                           "./internal/plugin::TestQuotaDescribeKeepsLegacyAndScopedCapabilities"
+                                       ],
+                             "forbid":  [
+                                            "return okEnvelope\\(pluginapi\\.QuotaDescribeResponse\\{SupportedProviders:",
+                                            "(?s)\\btype hostHTTPReq struct \\{(?:(?!host_callback_id)[^}])*\\}",
+                                            "^\\t\\tresult, err := m\\.FetchQuota\\(context\\.Background\\(\\), req\\)"
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "upstream-washout origin/main on protected files ; ./internal/plugin::TestQuotaInvocationCallbackContextIsForwarded \u0026\u0026 ./internal/plugin::TestExecutorInvocationForwardsScopedHTTPContext \u0026\u0026 ./internal/plugin::TestQuotaDescribeKeepsLegacyAndScopedCapabilities",
+                                           "result":  "washout -\u003e red; restore worktree discarded",
+                                           "proof_method":  "upstream-washout",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "no separable introduce commit; proved via upstream-washout against origin/main"
+                                       },
+                             "notes":  "Offline ABI checks only: tests do not exercise Core gate policy or end-to-end admission."
+                         },
+                         {
+                             "id":  "OCODE-08",
+                             "title":  "Default /inference/go/v1 endpoint",
+                             "priority":  "P1",
+                             "contract":  "Without a base-url setting, discovery, inference and quota target https://opencode.ai/inference/go/v1 and metadata advertises it. Explicit base-url settings, including the legacy /zen/go/v1 path, still take precedence.",
+                             "surface":  [
+                                             "base-url",
+                                             "plugin.register",
+                                             "executor.execute",
+                                             "quota.fetch"
+                                         ],
+                             "files":  [
+                                           "internal/config/config.go",
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/executor.go",
+                                           "internal/plugin/quota.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestOpenCodeEndpointDefaultAndExplicitOverride"
+                                       ],
+                             "forbid":  [
+                                            "^\\s*DefaultBaseURL\\s*=\\s*\"https://opencode\\.ai/zen/go/v1\""
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "ops/windows/README.md at c6f1272 records a then-production explicit /zen/go/v1 pin; RELEASE_NOTES.md explains default versus override. No tracked manifest establishes the current production value or intent; live configuration not checked. The offline legacy-default mutation went red."
+                         },
+                         {
+                             "id":  "OCODE-09",
+                             "title":  "Catalog protocol hints and fork family routing",
+                             "priority":  "P1",
+                             "contract":  "Absent a user override, catalog api hints win over family defaults. The fork families remain routable without hints, modern metadata is preserved, and a model with no route is excluded and diagnosed.",
+                             "surface":  [
+                                             "catalog.New/Refresh/Lookup/Models/Unsupported",
+                                             "model.static",
+                                             "executor.execute"
+                                         ],
+                             "files":  [
+                                           "internal/catalog/catalog.go",
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/executor.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/catalog::TestForkCatalogRoutesThroughPublicSnapshot"
+                                       ],
+                             "forbid":  [
+                                            "(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"space-bunny\").)*^\\}",
+                                            "(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"beam\").)*^\\}",
+                                            "(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"iceman\").)*^\\}",
+                                            "(?s)^var prefixRoutes\\s*=\\s*\\[\\]struct\\s*\\{[^}]*\\}\\s*\\{(?:(?!^\\}|\\{[ \\t]*\"claude\").)*^\\}"
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "The upstream table at 2cfb5f7 is missing space-bunny, beam, iceman and claude. Swapping in that table made both L1 and the independent public-snapshot test red; removing the hint produced a separate behavior failure. The restored table and hint pass."
+                         },
+                         {
+                             "id":  "OCODE-10",
+                             "title":  "Catalog diagnostics in host log messages",
+                             "priority":  "P2",
+                             "contract":  "Catalog refresh puts excluded model identities and reasons plus normalization warnings in the visible warn message, not only in fields that the host ignores.",
+                             "surface":  [
+                                             "plugin.reconfigure",
+                                             "host.log",
+                                             "model.static"
+                                         ],
+                             "files":  [
+                                           "internal/plugin/plugin.go",
+                                           "internal/catalog/catalog.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestUnroutableModelExcludedWithDiagnostic"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Uses an in-process loopback fixture, not a live host or upstream."
+                         },
+                         {
+                             "id":  "OCODE-11",
+                             "title":  "Cold-start auth path tolerance and strict creation",
+                             "priority":  "P0",
+                             "contract":  "Registration can recover an existing credential from a readable relative host path and skip unreadable or malformed files. Credential creation refuses to proceed if existing credentials cannot be inspected for duplicates.",
+                             "surface":  [
+                                             "plugin.register",
+                                             "host.auth.list",
+                                             "host.auth.save",
+                                             "POST /v0/management/plugins/cpa-credential-opencode/credentials"
+                                         ],
+                             "files":  [
+                                           "internal/plugin/plugin.go",
+                                           "internal/plugin/credentials.go",
+                                           "internal/plugin/auth.go"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestColdStartRegistersWithMixedHostAuthPaths",
+                                           "./internal/plugin::TestCredentialRouteToleratesRelativeHostPaths"
+                                       ],
+                             "forbid":  [
+                                            "return fmt\\.Errorf\\(\"(?:existing auth record has no absolute path|cannot read existing plugin auth record|existing plugin auth record is invalid)\"\\)"
+                                        ],
+                             "guard":  {
+                                           "verified":  "2026-12-05",
+                                           "command":  "upstream-washout origin/main on protected files ; ./internal/plugin::TestColdStartRegistersWithMixedHostAuthPaths \u0026\u0026 ./internal/plugin::TestCredentialRouteToleratesRelativeHostPaths",
+                                           "result":  "washout -\u003e red; restore worktree discarded",
+                                           "proof_method":  "upstream-washout",
+                                           "upstream_ref":  "origin/main",
+                                           "reason":  "no separable introduce commit; proved via upstream-washout against origin/main"
+                                       },
+                             "notes":  "The mixed host list has a broken absolute file, a missing relative path and a readable relative file without a host ID. Only the new configured credential should be saved at registration."
+                         },
+                         {
+                             "id":  "OCODE-12",
+                             "title":  "Composed version identity",
+                             "priority":  "P1",
+                             "contract":  "VERSION, the compiled generated constant and plugin registration report the same upstream baseline plus fork semver identity.",
+                             "surface":  [
+                                             "VERSION",
+                                             "ordinary build",
+                                             "plugin.register"
+                                         ],
+                             "files":  [
+                                           "VERSION",
+                                           "internal/plugin/version_generated.go",
+                                           "internal/plugin/plugin.go",
+                                           "AGENTS.md"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestGeneratedVersionMatchesFileAndRegistration"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Hub ops/update-versions.ps1 -Check with explicit isolated -Root and -Repository validates the upstream tag portion; the Go test is Git-independent. A valid-looking mismatched VERSION file went red without editing generated code."
+                         },
+                         {
+                             "id":  "OCODE-13",
+                             "title":  "Guarded Windows deployment and rollback",
+                             "priority":  "P2",
+                             "contract":  "The pinned Windows launcher records launch/exit receipts; deployment verifies hashes and a recovery watchdog before stopping in reverse dependency order. On failure it restores verified files and records rollback without credential material.",
+                             "surface":  [
+                                             "ops/windows/deploy_plugin.py \u003cmanifest.json\u003e",
+                                             "ops/windows/deploy_plugin.py \u003cmanifest.json\u003e --recover",
+                                             "ops/windows/run-deployment.ps1"
+                                         ],
+                             "files":  [
+                                           "ops/windows/deploy_plugin.py",
+                                           "ops/windows/run-deployment.ps1",
+                                           "ops/windows/README.md"
+                                       ],
+                             "tests":  [
+                                           "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_bad_backup_refuses_before_stop",
+                                           "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_rollback_restores_hash_and_records_result",
+                                           "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_service_start_attempts_every_original_service",
+                                           "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_slow_connection_close_has_total_deadline",
+                                           "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_stop_refuses_pending_service_state",
+                                           "ops/windows/test_deploy_plugin.py::unittest:DeploymentTests.test_stop_reverse_dependency_order"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Offline unit evidence for backup rejection, rollback, dependencies and bounded HTTP; elevation, actual services/watchdog handshake and installed stack are not exercised."
+                         },
+                         {
+                             "id":  "OCODE-14",
+                             "title":  "Opt-in controlled live fixtures only",
+                             "priority":  "P2",
+                             "contract":  "The scoped-quota and inference-gate live fixtures require opt-in environment settings and literal loopback fixture URLs. They do not default to the user\u0027s CPA listener.",
+                             "surface":  [
+                                             "CPA_QUOTA_CONTROLLED_*",
+                                             "CPA_GATE_CONTROLLED_*"
+                                         ],
+                             "files":  [
+                                           "tests/live_smoke_test.go"
+                                       ],
+                             "tests":  [
+
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "manual: inspect TestLiveControlledScopedQuota and TestLiveControlledInferenceGate in tests/live_smoke_test.go for unset-env Skip and literal loopback validation before any request. Actual fixture acceptance requires isolated Manager/Core and plugin; live-tagged tests intentionally not executed for #122."
+                         },
+                         {
+                             "id":  "OCODE-15",
+                             "title":  "Chinese fork homepage and separate upstream guide",
+                             "priority":  "P2",
+                             "contract":  "README.md remains the Chinese fork homepage with a single labelled entry to the English README-source.md archive. The archive tracks the upstream guide independently; AGENTS.md retains the coordinated version-bump policy.",
+                             "surface":  [
+                                             "README.md",
+                                             "README-source.md",
+                                             "AGENTS.md"
+                                         ],
+                             "files":  [
+                                           "README.md",
+                                           "README-source.md",
+                                           "AGENTS.md"
+                                       ],
+                             "tests":  [
+                                           "./internal/plugin::TestForkHomepageKeepsSeparateUpstreamGuide",
+                                           "./internal/plugin::TestGeneratedVersionMatchesFileAndRegistration"
+                                       ],
+                             "forbid":  [
+
+                                        ],
+                             "guard":  {
+
+                                       },
+                             "notes":  "Replacing the homepage with the English archive went red. At merge review compare README-source.md with the incoming upstream guide, verify its relative links, and check that AGENTS.md still documents the Hub\u0027s coordinated version bump and -Check. The mapped tests cover the homepage/archive split and the resulting version identity, not those review steps."
+                         }
+                     ]
 }
