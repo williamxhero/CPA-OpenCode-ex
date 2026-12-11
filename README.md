@@ -1,15 +1,45 @@
 # CPA-OpenCode-ex
 
-本库基于 [opencode-go-cliproxyapi](https://github.com/massiveits/opencode-go-cliproxyapi)。基础安装与配置见[上游使用说明（英文）](README-source.md)。
+<img align="right" src="./ex-badge.svg" alt="EX fork" width="76" />
+
+基于 [opencode-go-cliproxyapi](https://github.com/massiveits/opencode-go-cliproxyapi) 的 OpenCode Go 凭证插件。Chat Completions、Messages 和 Responses 共用一个 `opencode-go` 提供商。你可以用同一组密钥调用不同协议的模型，分别查看每把密钥的滚动、周和月额度。
+
+[上游使用说明（英文）](README-source.md) · [插件配置](internal/config/config.go) · [兼容性检查](docs/fork/REQUIREMENTS.md)
 
 ## 使用本库的改进
 
-在兼容的 [CPA-Core-ex](https://github.com/williamxhero/CPA-Core-ex) 中加载 `cpa-credential-opencode`，将不同协议的模型配置到同一个 `opencode-go` Provider。独立构建时，插件与宿主须使用兼容 SDK；统一发布使用 [CPA-Manager-Plus-ex 的 OpenCode Go 插件目录](https://github.com/williamxhero/CPA-Manager-Plus-ex/tree/main/providers/opencode-go)。
+1. 在兼容的 [CPA-Core-ex](https://github.com/williamxhero/CPA-Core-ex) 中加载 `cpa-credential-opencode`。在 [CPA-Manager-Plus-ex](https://github.com/williamxhero/CPA-Manager-Plus-ex) 的「添加凭证」中选择 OpenCode Go，给不同用途的密钥分别设置别名。
+2. 在「额度接入」选择具体凭证，点击「刷新额度」。检查滚动、周、月三个窗口和重置时间。推理与额度查询优先使用这条凭证的 `base_url`，没有单独指定时再使用插件配置的 `base-url`。
+3. 客户端使用目录中发布的模型 ID 发起请求。若模型缺失，先查看目录刷新日志里的模型名和排除原因，再检查协议开关或路由覆盖。
+
+默认服务地址为 `https://opencode.ai/inference/go/v1`。显式设置的旧地址仍会生效。排查地址不一致时，先检查凭证本身，再检查全局配置。凭证地址无效时插件会在发送前拒绝请求。
 
 ## 相对上游的主要改进
 
-- **单一 Provider 与多协议路由**：上游需要为 Chat Completions、Messages 和 Responses 分别维护配置，密钥轮换和冷却也无法共享。本 fork 以 opencode-go 统一模型命名空间和密钥池，在插件内完成协议翻译、路由和调度。
-- **凭证管理与安全命名**：上游凭证缺少稳定的管理入口，展示名可能泄露密钥片段。本 fork 提供管理 API；有显式别名就显示别名，否则显示掩码，认证文件名不再携带密钥片段。
-- **原生额度查询**：上游没有把额度查询绑定到当前选中的真实凭证。本 fork 注册原生 quota provider，支持滚动、周、月窗口，并将查询结果明确归属到选定凭证。
-- **动态模型目录**：上游模型列表容易和 OpenCode Go 实际目录脱节，凭证模型接口为空时也缺少可诊断的恢复路径。本 fork 按成功刷新同步完整模型目录，覆盖 Space Bunny 等模型，吸收有证据的 fork 修复，并用自动回退部署保护凭证和现有排除规则。对应 [issue #2](https://github.com/williamxhero/CPA-OpenCode-ex/issues/2)。
-- **宿主身份围栏**：上游回调范围过宽，宿主难以确认额度和刷新请求来自哪个身份。本 fork 保留选定凭证的回调范围和调用上下文，让宿主可以对身份、来源和能力做持久化门禁。
+### 一次 429 会影响哪些密钥？
+
+| 上游返回 | 插件如何处理 |
+| --- | --- |
+| 429 且明确指出 OpenCode Go 的滚动、周或月额度耗尽 | 仅将本次选用的凭证标记为额度耗尽。重置提示缺失或无效时不推测恢复时间，其他密钥仍可参与调度。 |
+| 普通 429 | 保留常规限流处理，不推断整把密钥的订阅额度已经耗尽。 |
+| 首字节前收到 408、500、502、503、504 或 520–526 | 将有效的 `Retry-After` 秒数或未来 HTTP 日期转换为 `retry_after_seconds` 交给 Core，由 Core 决定等待或换号。 |
+
+例如，503 携带 `Retry-After: 60` 时，插件会传递 60 秒。配合默认换号阈值为 30 秒的新版 Core，若有另一把可立即使用的密钥，请求就能先走备用密钥。额度型 429 仍使用自己的窗口重置提示。
+
+### 上游目录里有模型，客户端为什么看不到？
+
+[模型目录](internal/catalog) 先应用用户在 `route-overrides` 中指定的路由，再读取目录里的 `api` 提示，缺少提示时按已知模型族选择协议。没有可用路由的模型会被排除，刷新日志会列出原因。需要指定独立目录时使用 `catalog-url`，要限制协议时检查 `protocols`。
+
+### 多把密钥如何区分？
+
+- 相同密钥和服务地址重复添加时返回 `409`。别名优先展示，没有别名时显示掩码，自动生成的文件名不含密钥片段。
+- 兼容旧面板的 `OpenCode Go Quota` 页面复用原生额度查询。调用 `POST /v0/management/plugins/cpa-credential-opencode/quota-usage` 时，先用 `{}` 列出卡片，再用 `{"key_id":"<卡片 ID>"}` 查询选中卡片。未知 ID 返回 `404`，上游额度查询失败返回 `502`。
+- 独立构建时，插件与宿主应使用兼容的 SDK。统一发布使用 [Manager 内的 OpenCode Go 模块](https://github.com/williamxhero/CPA-Manager-Plus-ex/tree/main/providers/opencode-go)，需核对该模块实际包含的版本。
+
+<details>
+<summary>功能记录与相关议题</summary>
+
+- 瞬时错误等待提示 · [解析与转发规则](internal/plugin/executor.go)
+- 动态模型目录 · [#2](https://github.com/williamxhero/CPA-OpenCode-ex/issues/2)
+
+</details>
