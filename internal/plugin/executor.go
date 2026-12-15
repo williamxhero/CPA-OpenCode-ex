@@ -56,7 +56,7 @@ type resolvedExecution struct {
 // failure envelope.
 func (m *Manager) resolveExecution(req executorRequest) (*resolvedExecution, []byte) {
 	m.mu.RLock()
-	cfg, mgr := m.cfg, m.mgr
+	cfg, providerCatalog := m.cfg, m.mgr
 	m.mu.RUnlock()
 	if req.AuthProvider != ProviderID {
 		return nil, classEnvelope(&errclass.Error{Class: errclass.ClassAuth, Message: "selected auth provider is not opencode-go"})
@@ -71,6 +71,17 @@ func (m *Manager) resolveExecution(req executorRequest) (*resolvedExecution, []b
 		return nil, classEnvelope(&errclass.Error{Class: errclass.ClassAuth, Message: err.Error()})
 	}
 	cfg.BaseURL = baseURL
+	var mgr *catalog.Manager
+	m.mu.RLock()
+	if m.mgr == providerCatalog {
+		selection := selectedModelKey{authID: req.AuthID, keyDigest: sha256.Sum256([]byte(key)), baseURL: baseURL}
+		if m.selected == nil {
+			mgr = providerCatalog
+		} else if entry := m.selected[selection]; entry != nil {
+			mgr = entry.snapshot.Load()
+		}
+	}
+	m.mu.RUnlock()
 	var rec catalog.ModelRecord
 	var found bool
 	if mgr != nil && req.Model != "" {

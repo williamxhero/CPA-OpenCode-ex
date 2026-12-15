@@ -200,6 +200,16 @@ func (m *Manager) SeedFrom(prev *Manager) {
 // catalog.stale-while-unavailable is enabled, otherwise the routable set
 // is cleared until the next success (FR-002).
 func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
+	return m.refresh(ctx, apiKey, false)
+}
+
+// RefreshSelected requires an explicit model list before publishing it as the
+// complete catalog of a selected credential.
+func (m *Manager) RefreshSelected(ctx context.Context, apiKey string) error {
+	return m.refresh(ctx, apiKey, true)
+}
+
+func (m *Manager) refresh(ctx context.Context, apiKey string, requireModelList bool) error {
 	if m.client == nil {
 		// Only direct construction can produce a nil host client
 		// (production always wires the bridge); fail loudly through the
@@ -240,6 +250,9 @@ func (m *Manager) Refresh(ctx context.Context, apiKey string) error {
 		warns = append(warns, `upstream catalog response missing "data" field`)
 	} else if err := json.Unmarshal(env.Data, &entries); err != nil {
 		return m.fail("invalid json")
+	}
+	if requireModelList && entries == nil {
+		return m.fail("response has no model list")
 	}
 	m.swap(entries, warns...)
 	return nil
@@ -389,6 +402,14 @@ func (m *Manager) resolve(e rawModel) (Route, string, bool, string) {
 	}
 	if route, ok := routeFromUpstreamAPI(e.API); ok {
 		return route, "", true, ""
+	}
+	// These APIs describe a different endpoint even when the model ID has
+	// a known family prefix. Legacy catalogs may still carry only URL/SDK
+	// metadata under api, which leaves family fallback available.
+	for _, unsupported := range []string{"embeddings", "generate-content", "interactions", "systemone"} {
+		if _, ok := e.API[unsupported]; ok {
+			return "", "", false, ""
+		}
 	}
 	id := strings.ToLower(e.ID)
 	for _, p := range prefixRoutes {

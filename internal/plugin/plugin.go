@@ -51,9 +51,10 @@ type Manager struct {
 	// their stop-wait-install steps cannot interleave into orphaned tickers.
 	lifeMu sync.Mutex
 
-	mu  sync.RWMutex
-	cfg config.Config
-	mgr *catalog.Manager
+	mu       sync.RWMutex
+	cfg      config.Config
+	mgr      *catalog.Manager
+	selected map[selectedModelKey]*selectedModelCatalog
 	// stop/done manage the one background refresh goroutine; both nil
 	// when no loop is running.
 	stop chan struct{}
@@ -82,7 +83,7 @@ func (m *Manager) HandleCall(method string, request []byte) (resp []byte, err er
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
 		return m.handleLifecycle(request)
 	case pluginabi.MethodModelStatic, pluginabi.MethodModelForAuth:
-		return m.handleModels()
+		return m.handleModels(method, request)
 	case pluginabi.MethodPluginShutdown:
 		return m.handleShutdown()
 	case pluginabi.MethodExecutorExecute:
@@ -188,6 +189,7 @@ type lifecycleRequest struct {
 
 type capabilities struct {
 	ModelProvider         bool                         `json:"model_provider"`
+	SelectedModelRefresh  bool                         `json:"selected_model_refresh"`
 	AuthProvider          bool                         `json:"auth_provider"`
 	Executor              bool                         `json:"executor"`
 	ExecutorModelScope    pluginapi.ExecutorModelScope `json:"executor_model_scope,omitempty"`
@@ -271,6 +273,7 @@ func registrationEnvelope() []byte {
 		},
 		Capabilities: capabilities{
 			ModelProvider:         true,
+			SelectedModelRefresh:  true,
 			AuthProvider:          true,
 			Executor:              true,
 			ExecutorModelScope:    pluginapi.ExecutorModelScopeOAuth,
@@ -337,6 +340,7 @@ func (m *Manager) handleLifecycle(request []byte) ([]byte, error) {
 		mgr.SeedFrom(m.mgr)
 	}
 	m.mgr = mgr
+	m.selected = nil
 	stop, done := make(chan struct{}), make(chan struct{})
 	m.stop, m.done = stop, done
 	interval := cfg.Catalog.RefreshInterval
@@ -429,13 +433,7 @@ func (m *Manager) materializeAuthRecords(ctx context.Context, cfg config.Config)
 	return nil
 }
 
-// handleModels implements model.static / model.for_auth (FR-003): the last
-// good catalog snapshot mapped to wire ModelInfos; empty catalog yields an
-// empty slice, not an error.
-func (m *Manager) handleModels() ([]byte, error) {
-	m.mu.RLock()
-	mgr := m.mgr
-	m.mu.RUnlock()
+func modelResponse(mgr *catalog.Manager) pluginapi.ModelResponse {
 	models := make([]pluginapi.ModelInfo, 0)
 	if mgr != nil {
 		for _, rec := range mgr.Models() {
@@ -452,7 +450,7 @@ func (m *Manager) handleModels() ([]byte, error) {
 			})
 		}
 	}
-	return okEnvelope(pluginapi.ModelResponse{Provider: ProviderID, Models: models}), nil
+	return pluginapi.ModelResponse{Provider: ProviderID, Models: models}
 }
 
 // shutdownDrainTimeout bounds how long handleShutdown waits for orphaned
@@ -479,6 +477,7 @@ func (m *Manager) handleShutdown() ([]byte, error) {
 	}
 	m.mu.Lock()
 	m.cfg, m.mgr = config.Config{}, nil
+	m.selected = nil
 	m.mu.Unlock()
 	return okEnvelope(struct{}{}), nil
 }
