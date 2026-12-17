@@ -242,10 +242,11 @@ func pluginConfigFields() []pluginapi.ConfigField {
 			Type:        pluginapi.ConfigFieldTypeObject,
 			Description: "Explicit route overrides per model (`<model-id>: {protocol: string, endpoint: string}`).",
 		},
+		{Name: "aggregate-chat-models", Type: pluginapi.ConfigFieldTypeArray, Description: "Legacy restriction on Core internal streaming. Omit for automatic selection, list upstream model IDs to restrict it, or use [] to disable."},
 		{
 			Name:        "request-timeout",
 			Type:        pluginapi.ConfigFieldTypeString,
-			Description: "Upstream HTTP request timeout (default: 5m).",
+			Description: "Inference idle window and control-plane HTTP timeout (default: 5m).",
 		},
 		{
 			Name:        "max-response-bytes",

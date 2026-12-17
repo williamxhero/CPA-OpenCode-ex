@@ -12,13 +12,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/chatstream"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 
@@ -38,8 +39,9 @@ import (
 // ids returned by DoStream are UPSTREAM and never interchangeable (§4).
 type executorRequest struct {
 	pluginapi.ExecutorRequest
-	StreamID       string `json:"stream_id,omitempty"`
-	HostCallbackID string `json:"host_callback_id,omitempty"`
+	InternalStreaming bool   `json:"internal_streaming,omitempty"`
+	StreamID          string `json:"stream_id,omitempty"`
+	HostCallbackID    string `json:"host_callback_id,omitempty"`
 }
 
 // resolvedExecution carries everything both execution paths need after
@@ -97,6 +99,21 @@ func (m *Manager) resolveExecution(req executorRequest) (*resolvedExecution, []b
 	return &resolvedExecution{cfg: cfg, rec: rec, key: key, tools: *shared.NewResponseTools()}, nil
 }
 
+// An attempt deadline does not imply that the caller has stopped waiting.
+// The stream-start context is no longer authoritative after headers arrive.
+func inferenceFailure(ctx context.Context, err error) *errclass.Error {
+	failure := errclass.FromNetwork(err)
+	switch {
+	case errors.Is(err, chatstream.ErrIdle), errors.Is(err, context.DeadlineExceeded),
+		ctx.Err() == context.DeadlineExceeded && !errors.Is(err, chatstream.ErrWire) && !errors.Is(err, io.ErrUnexpectedEOF):
+		failure.StatusCode = http.StatusGatewayTimeout
+		failure.Message = "inference attempt exceeded request-timeout"
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, chatstream.ErrWire):
+		failure.StatusCode = http.StatusBadGateway
+	}
+	return failure
+}
+
 // handleExecute implements executor.execute (non-stream). Stream-flagged
 // requests are routed to the stream path instead of rejected.
 func (m *Manager) handleExecute(request []byte) ([]byte, error) {
@@ -125,17 +142,26 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
 	debugTrace("executor resolved public_model=%s upstream_model=%s route=%s url=%s key_count=%d", req.Model, res.rec.UpstreamID, res.rec.Protocol, url, len(res.cfg.APIKeys))
 	debugTrace("executor sending non-stream url=%s body_len=%d", url, len(upstreamBody))
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), inferenceCallbackContextKey{}, req.HostCallbackID), res.cfg.RequestTimeout)
+	protocol := chatstream.Protocol(res.rec.Protocol)
+	plan := chatstream.PluginRoute{
+		HostCallbackID: req.HostCallbackID, Negotiated: req.InternalStreaming,
+		Endpoint: url, Model: res.rec.UpstreamID, Source: req.SourceFormat, Protocol: protocol,
+		Original: req.OriginalRequest, Body: upstreamBody, Legacy: res.cfg.AggregateChatModels, Idle: res.cfg.RequestTimeout,
+	}.Resolve(m.bridge.callWithTimeout)
+	ctx, cancel := plan.Context(context.WithValue(context.Background(), inferenceCallbackContextKey{}, req.HostCallbackID))
 	defer cancel()
-	resp, err := m.bridge.Do(ctx, pluginapi.HTTPRequest{
+	resp, err := chatstream.Execute(ctx, m.bridge, pluginapi.HTTPRequest{
 		Method:  http.MethodPost,
 		URL:     url,
 		Headers: upstreamAuthHeaders(res.rec.Protocol, res.key, sessionID),
-		Body:    upstreamBody,
-	})
+		Body:    plan.Body,
+	}, plan.Aggregate, protocol, plan.Idle, res.cfg.MaxResponseBytes)
+	if chatstream.LocalFailure(err) {
+		return classEnvelope(errclass.Translation(err.Error())), nil
+	}
 	if err != nil {
 		debugTrace("executor non-stream network error: %v", err)
-		return classEnvelope(errclass.FromNetwork(err)), nil
+		return classEnvelope(inferenceFailure(ctx, err)), nil
 	}
 	debugTrace("executor received non-stream status=%d body_len=%d", resp.StatusCode, len(resp.Body))
 	if resp.StatusCode >= 400 {
@@ -484,8 +510,14 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 
 	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.rec.EndpointPath)
 	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), inferenceCallbackContextKey{}, req.HostCallbackID), res.cfg.RequestTimeout)
+	plan := chatstream.PluginRoute{
+		HostCallbackID: req.HostCallbackID, Negotiated: req.InternalStreaming, Native: true,
+		Endpoint: url, Model: res.rec.UpstreamID, Source: req.SourceFormat, Protocol: chatstream.Protocol(res.rec.Protocol),
+		Original: req.OriginalRequest, Body: upstreamBody, Legacy: res.cfg.AggregateChatModels, Idle: res.cfg.RequestTimeout,
+	}.Resolve(m.bridge.callWithTimeout)
+	ctx, cancel := plan.Context(context.WithValue(context.Background(), inferenceCallbackContextKey{}, req.HostCallbackID))
 	defer cancel()
+	started := time.Now()
 	st, headers, id, err := m.bridge.DoStream(ctx, pluginapi.HTTPRequest{
 		Method:  http.MethodPost,
 		URL:     url,
@@ -494,12 +526,12 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 	})
 	debugTrace("executor stream DoStream status=%d upstreamID=%s err=%v", st, id, err)
 	if err != nil {
-		return classEnvelope(errclass.FromNetwork(err)), nil
+		return classEnvelope(inferenceFailure(ctx, err)), nil
 	}
 	if st >= 400 {
 		var body []byte
 		if id != "" {
-			watchdog := time.AfterFunc(res.cfg.RequestTimeout, func() {
+			watchdog := time.AfterFunc(plan.Idle, func() {
 				_ = m.bridge.StreamClose(id)
 			})
 			body, _, _, _ = m.bridge.StreamRead(id)
@@ -517,32 +549,22 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 		if m.bridge != nil {
 			defer m.bridge.inFlight.Done()
 		}
-		m.pumpStream(downID, id, res, req.SourceFormat)
+		m.pumpStream(downID, id, res, req.SourceFormat, started, plan.Idle)
 	}()
 	return okEnvelope(struct{}{}), nil
 }
 
-func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, sourceFormat string) {
-	var closeOnce sync.Once
-	closeStreams := func(downErrMsg string) {
-		closeOnce.Do(func() {
-			_ = m.bridge.StreamClose(upstreamID)
-			_ = m.bridge.StreamCloseDownstream(downID, downErrMsg)
-		})
+func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, sourceFormat string, started time.Time, idle time.Duration) {
+	var upOnce, downOnce sync.Once
+	closeUpstream := func() { upOnce.Do(func() { _ = m.bridge.StreamClose(upstreamID) }) }
+	closeStreams := func(msg string) {
+		closeUpstream()
+		downOnce.Do(func() { _ = m.bridge.StreamCloseDownstream(downID, msg) })
 	}
 	defer closeStreams("")
-
-	var aborted atomic.Bool
-	watchdog := time.AfterFunc(res.cfg.RequestTimeout, func() {
-		defer func() {
-			if r := recover(); r != nil && m.bridge != nil {
-				_ = m.bridge.Log("error", "stream watchdog panicked", nil)
-			}
-		}()
-		aborted.Store(true)
-		_ = m.bridge.StreamClose(upstreamID)
-	})
+	watchdog := chatstream.NewGuard(started, idle, closeUpstream)
 	defer watchdog.Stop()
+	var decoder chatstream.Decoder
 
 	conv := newStreamConverter(res.rec.Protocol, sourceFormat, &res.tools)
 	var (
@@ -554,7 +576,7 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 		payload, readErrMsg, closed, err := m.bridge.StreamRead(upstreamID)
 		debugTrace("executor stream read chunk_len=%d closed=%t readErrMsg=%q err=%v", len(payload), closed, readErrMsg, err)
 		upstreamClosed = closed
-		if aborted.Load() {
+		if watchdog.Expired() {
 			closeStreams(errclass.Redact("stream exceeded request-timeout"))
 			return
 		}
@@ -571,6 +593,7 @@ func (m *Manager) pumpStream(downID, upstreamID string, res *resolvedExecution, 
 			closeStreams(errclass.Redact("stream exceeded max-response-bytes"))
 			return
 		}
+		decoder.Observe(payload, closed, chatstream.Protocol(res.rec.Protocol), watchdog)
 		events, done, convErr := conv.Feed(payload)
 		if convErr != nil {
 			closeStreams(errclass.Redact(convErr.Message))

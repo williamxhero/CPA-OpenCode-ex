@@ -19,6 +19,9 @@ func newRoutingContractManager(t *testing.T, yaml string) (*Manager, *fakeCaller
 		"/usage":            `{"usage":{"rolling":{"percent":25}}}`,
 	})
 	m, f := newTestManager(wrapWithCatalog(testCatalogJSON, func(method string, payload []byte) ([]byte, error) {
+		if method == pluginabi.MethodHostHTTPOperationOpen {
+			return hostOK(map[string]string{"operation_id": "test-op"}), nil
+		}
 		if method == pluginabi.MethodHostHTTPDo {
 			return nonStream(method, payload)
 		}

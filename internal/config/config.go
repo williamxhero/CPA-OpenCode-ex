@@ -49,32 +49,34 @@ type RouteOverride struct {
 }
 
 type Config struct {
-	BaseURL          string
-	CatalogURL       string
-	ModelPrefix      ModelPrefix
-	APIKeys          []APIKey
-	Catalog          Catalog
-	Protocols        Protocols
-	RouteOverrides   map[string]RouteOverride
-	AllowHTTP        bool
-	RequestTimeout   time.Duration
-	MaxResponseBytes int64
+	AggregateChatModels []string
+	BaseURL             string
+	CatalogURL          string
+	ModelPrefix         ModelPrefix
+	APIKeys             []APIKey
+	Catalog             Catalog
+	Protocols           Protocols
+	RouteOverrides      map[string]RouteOverride
+	AllowHTTP           bool
+	RequestTimeout      time.Duration
+	MaxResponseBytes    int64
 }
 
 // rawConfig mirrors the YAML shape; pointer fields distinguish "unset"
 // (apply default) from explicitly-set values including "" (validate as-is).
 // Unknown fields are ignored (host may pass extra keys).
 type rawConfig struct {
-	BaseURL          *string                  `yaml:"base-url"`
-	CatalogURL       *string                  `yaml:"catalog-url"`
-	ModelPrefix      rawPrefix                `yaml:"model-prefix"`
-	APIKeys          []rawKey                 `yaml:"api-keys"`
-	Catalog          rawCatalog               `yaml:"catalog"`
-	Protocols        rawProtocols             `yaml:"protocols"`
-	RouteOverrides   map[string]RouteOverride `yaml:"route-overrides"`
-	AllowHTTP        bool                     `yaml:"allow-http"`
-	RequestTimeout   *string                  `yaml:"request-timeout"`
-	MaxResponseBytes *int64                   `yaml:"max-response-bytes"`
+	AggregateChatModels []string                 `yaml:"aggregate-chat-models"`
+	BaseURL             *string                  `yaml:"base-url"`
+	CatalogURL          *string                  `yaml:"catalog-url"`
+	ModelPrefix         rawPrefix                `yaml:"model-prefix"`
+	APIKeys             []rawKey                 `yaml:"api-keys"`
+	Catalog             rawCatalog               `yaml:"catalog"`
+	Protocols           rawProtocols             `yaml:"protocols"`
+	RouteOverrides      map[string]RouteOverride `yaml:"route-overrides"`
+	AllowHTTP           bool                     `yaml:"allow-http"`
+	RequestTimeout      *string                  `yaml:"request-timeout"`
+	MaxResponseBytes    *int64                   `yaml:"max-response-bytes"`
 }
 
 type rawPrefix struct {
@@ -145,10 +147,10 @@ func Load(yamlBytes []byte) (Config, error) {
 			Messages:        orDefault(raw.Protocols.Messages, true),
 			Responses:       orDefault(raw.Protocols.Responses, true),
 		},
-		RouteOverrides:   raw.RouteOverrides,
-		AllowHTTP:        raw.AllowHTTP,
-		RequestTimeout:   requestTimeout,
-		MaxResponseBytes: orDefault(raw.MaxResponseBytes, DefaultMaxResponseBytes),
+		RouteOverrides:      raw.RouteOverrides,
+		AllowHTTP:           raw.AllowHTTP,
+		RequestTimeout:      requestTimeout,
+		AggregateChatModels: raw.AggregateChatModels, MaxResponseBytes: orDefault(raw.MaxResponseBytes, DefaultMaxResponseBytes),
 	}
 	if raw.CatalogURL != nil {
 		// Mirror the derived-default trim so an explicit trailing-slash

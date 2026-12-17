@@ -6,6 +6,27 @@
 
 [上游使用说明（英文）](README-source.md) · [插件配置](internal/config/config.go) · [兼容性检查](docs/fork/REQUIREMENTS.md)
 
+## 长请求与内部流式聚合
+
+支持能力协商的 [CPA-Core-ex](https://github.com/williamxhero/CPA-Core-ex) 默认自动选择内部流式。插件选定模型、端点和协议后，先检查原始请求和转换结果，再向 Core 查询本次发送方式。对兼容的非流式 Chat 请求，插件按目录选定的 Responses、Chat Completions 和 Messages 协议接收事件，最后返回一份 JSON。新模型不需要逐个加入名单。
+
+客户端使用 `stream: true` 时仍逐段接收原生流。托管工具、多模态和无法无损还原的请求沿用原路径。只有 Core 可以根据明确的上游拒绝证据、重放安全性和剩余预算决定是否改走原路径，插件不会自行补发。
+
+旧配置仍可在 `plugins.configs.cpa-credential-opencode` 下限制聚合范围。例如
+
+```yaml
+aggregate-chat-models: [grok-4.7, kimi-k3.1-pro, minimax-m4]
+request-timeout: 5m
+```
+
+- 删除 `aggregate-chat-models` 即交给 Core 自动选择。显式列表只允许其中的上游模型 ID，`[]` 关闭此插件的内部聚合。全局关闭或人工排除始终优先。
+- 旧宿主没有能力协商时，仅处理明确列入名单的兼容请求。未配置名单、名单为空或新宿主协商失败时，保持原请求的传输方式。
+
+原生流和内部聚合使用 Core 选定的空闲窗口。未设置全局窗口时沿用插件的 `request-timeout`，默认 5 分钟。新增推理、摘要、正文或工具参数片段会重新计时，心跳和状态通知不会。原生非流式上游在完整响应前无法报告进度。调用方取消或整笔截止优先。
+
+构建时在临时 modfile 中将 `github.com/router-for-me/CLIProxyAPI/v8` 替换为同工作区含 `sdk/chatstream` 协商接口的 Core。
+
+
 ## 使用本库的改进
 
 1. 在兼容的 [CPA-Core-ex](https://github.com/williamxhero/CPA-Core-ex) 中加载 `cpa-credential-opencode`。在 [CPA-Manager-Plus-ex](https://github.com/williamxhero/CPA-Manager-Plus-ex) 的「添加凭证」中选择 OpenCode Go，给不同用途的密钥分别设置别名。
